@@ -1,0 +1,7 @@
+# PineconeDB Requirements
+# Install with: pip install -r requirements.txt
+
+pinecone>=5.0.0
+google-cloud-aiplatform>=1.40.0
+vertexai>=1.40.0
+numpy>=1.21.0

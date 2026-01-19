@@ -1,0 +1,63 @@
+# RAG System Requirements
+# Complete dependencies for PDF document question-answering system
+
+# ===== Core Dependencies =====
+
+# Pinecone Vector Database
+pinecone>=5.0.0
+pinecone-client>=3.0.0
+
+# Google Cloud & Vertex AI
+google-cloud-aiplatform>=1.40.0
+vertexai>=1.40.0
+google-auth>=2.25.0
+
+# Data Processing
+numpy>=1.21.0
+pandas>=2.0.0
+
+# ===== MinerU Dependencies =====
+# Already installed in your environment, included for reference
+# Uncomment if setting up fresh environment
+
+# magic-pdf[full]>=0.7.0
+# loguru>=0.7.0
+
+# ===== Utilities =====
+
+# Progress & Logging
+tqdm>=4.66.0
+loguru>=0.7.0
+
+# JSON & Data Handling
+orjson>=3.9.0  # Fast JSON parsing
+
+# ===== Optional Dependencies =====
+
+# For enhanced chatbot (uncomment if needed)
+# streamlit>=1.30.0        # Web UI for chatbot
+# gradio>=4.0.0            # Alternative web UI
+# langchain>=0.1.0         # Advanced RAG features
+
+# For development/testing
+# pytest>=7.4.0
+# black>=23.0.0
+# flake8>=6.1.0
+
+# ===== Installation Notes =====
+#
+# Basic Installation:
+#   pip install -r requirements.txt
+#
+# With development tools:
+#   pip install -r requirements.txt pytest black flake8
+#
+# For web UI:
+#   pip install -r requirements.txt streamlit
+#
+# ===== Environment Variables Required =====
+#
+# PINECONE_API_KEY          - Your Pinecone API key
+# PINECONE_ENVIRONMENT      - Pinecone region (e.g., us-east-1)
+# GOOGLE_APPLICATION_CREDENTIALS - Path to GCP service account JSON
+#
