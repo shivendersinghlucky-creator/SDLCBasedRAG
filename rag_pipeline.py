@@ -1,18 +1,19 @@
 """
-End-to-End RAG Pipeline: MinerU → Chunks → Embeddings → Pinecone
-==================================================================
-Complete pipeline for processing PDF documents into a searchable RAG system.
+End-to-End RAG Pipeline: MinerU → Chunks → Embeddings → Pinecone → Knowledge Graph
+===================================================================================
+Complete pipeline for processing PDF documents into a searchable RAG system with knowledge graph.
 
 Pipeline Steps:
 1. Chunk MinerU output using semantic chunking
 2. Generate embeddings using Vertex AI (gemini-embedding-001)
 3. Upload to Pinecone vector database
-4. Validate and provide statistics
+4. Build knowledge graph with Neo4j and entity extraction
 
 Usage:
     python rag_pipeline.py                    # Full pipeline
     python rag_pipeline.py --skip-chunking    # Use existing chunks
     python rag_pipeline.py --no-upload        # Generate embeddings only
+    python rag_pipeline.py --no-graph         # Skip knowledge graph
 """
 
 import os
@@ -27,6 +28,7 @@ from datetime import datetime
 # Import our modules
 from mineru_chunker import MinerUChunker, ChunkConfig
 from pinecodeDB.pinecone_manager import PineconeManager
+from graph_manager import KnowledgeGraphManager
 
 # Vertex AI imports
 from vertexai.language_models import TextEmbeddingModel
@@ -45,11 +47,13 @@ class RAGPipeline:
     Manages the full flow from PDF parsing to vector database.
     """
     
-    def __init__(self, upload_to_pinecone: bool = True):
+    def __init__(self, upload_to_pinecone: bool = True, build_knowledge_graph: bool = True):
         """Initialize pipeline components."""
         self.upload_to_pinecone = upload_to_pinecone
+        self.build_knowledge_graph = build_knowledge_graph
         self.pinecone_manager = None
         self.embedding_model = None
+        self.graph_manager = None
         self.stats = {
             'chunks_created': 0,
             'embeddings_generated': 0,
@@ -105,6 +109,23 @@ class RAGPipeline:
             print(f"💡 Make sure PINECONE_API_KEY is set in environment")
             return False
     
+    def setup_knowledge_graph(self):
+        """Initialize Knowledge Graph manager."""
+        if not self.build_knowledge_graph:
+            print("\n⏭️  Skipping Knowledge Graph setup (disabled)")
+            return True
+        
+        print("\n🔧 Setting up Knowledge Graph...")
+        
+        try:
+            self.graph_manager = KnowledgeGraphManager()
+            print("✅ Knowledge Graph manager initialized")
+            return True
+            
+        except Exception as e:
+            print(f"❌ Failed to initialize Knowledge Graph: {str(e)}")
+            return False
+    
     def step1_chunking(
         self, 
         input_dir: str = "mineru_output",
@@ -133,14 +154,14 @@ class RAGPipeline:
             chunker = MinerUChunker(config)
             
             # Process all documents
-            chunks = chunker.process_all_documents(input_dir)
+            chunks = chunker.process_all(input_dir)
             
             if not chunks:
                 print("⚠️  No chunks created")
                 return None
             
             # Save chunks
-            chunker.save_chunks(chunks, output_file)
+            chunker.save(chunks, output_file)
             
             self.stats['chunks_created'] = len(chunks)
             return chunks
@@ -337,6 +358,57 @@ class RAGPipeline:
             print(f"❌ Upload failed: {str(e)}")
             return False
     
+    def step4_build_knowledge_graph(self, chunks: List[Dict[str, Any]]) -> bool:
+        """
+        Step 4: Build knowledge graph from chunks.
+        
+        Returns:
+            True if successful, False otherwise
+        """
+        if not self.build_knowledge_graph:
+            print("\n⏭️  Skipping Knowledge Graph build (disabled)")
+            return True
+        
+        print("\n" + "=" * 70)
+        print("🕸️  STEP 4: Building Knowledge Graph")
+        print("=" * 70)
+        
+        try:
+            # Transform chunks to expected format for graph manager
+            transformed_chunks = []
+            for idx, chunk in enumerate(chunks):
+                transformed_chunk = {
+                    'text': chunk['text'],
+                    'metadata': {
+                        'pdf_name': chunk['metadata'].get('pdf_name', 'Unknown'),
+                        'page_number': chunk['metadata'].get('page_numbers', [0])[0] if chunk['metadata'].get('page_numbers') else 0,
+                        'chunk_index': chunk['metadata'].get('chunk_id', str(idx)),  # Use chunk_id or index as fallback
+                        'content_type': chunk['metadata'].get('content_type', 'text')
+                    }
+                }
+                transformed_chunks.append(transformed_chunk)
+            
+            print(f"📝 Processing {len(transformed_chunks)} chunks for knowledge graph...")
+            
+            # Clear existing graph and build new one
+            self.graph_manager.clear_graph()
+            self.graph_manager.create_schema_constraints()
+            
+            success = self.graph_manager.build_graph_from_chunks(transformed_chunks)
+            
+            if success:
+                print("✅ Knowledge Graph built successfully")
+                # Show graph summary
+                self.graph_manager.get_graph_summary()
+                return True
+            else:
+                print("❌ Knowledge Graph build failed")
+                return False
+            
+        except Exception as e:
+            print(f"❌ Knowledge Graph build failed: {str(e)}")
+            return False
+    
     def run_full_pipeline(
         self,
         skip_chunking: bool = False,
@@ -368,6 +440,9 @@ class RAGPipeline:
         
         if not self.setup_pinecone():
             return False
+            
+        if not self.setup_knowledge_graph():
+            return False
         
         # Step 1: Chunking
         if skip_chunking:
@@ -394,6 +469,11 @@ class RAGPipeline:
             print("\n⚠️  Pipeline completed with warnings: Upload failed")
             print("💡 Embeddings are saved locally and can be uploaded later")
         
+        # Step 4: Build Knowledge Graph
+        if not self.step4_build_knowledge_graph(chunks):
+            print("\n⚠️  Pipeline completed with warnings: Knowledge Graph build failed")
+            print("💡 Vector search will still work, but graph features will be unavailable")
+        
         self.stats['end_time'] = datetime.now()
         self.print_final_stats()
         
@@ -409,9 +489,13 @@ class RAGPipeline:
         print(f"✅ Chunks created:        {self.stats['chunks_created']}")
         print(f"✅ Embeddings generated:  {self.stats['embeddings_generated']}")
         print(f"✅ Vectors uploaded:      {self.stats['vectors_uploaded']}")
+        if self.graph_manager:
+            print(f"✅ Graph nodes created:   {self.graph_manager.stats['nodes_created']}")
+            print(f"✅ Graph relationships:   {self.graph_manager.stats['relationships_created']}")
+            print(f"✅ Entities extracted:    {self.graph_manager.stats['entities_extracted']}")
         print(f"⏱️  Total time:            {duration:.1f}s")
         print("=" * 70)
-        print("\n🎉 Pipeline complete! Your RAG system is ready.")
+        print("\n🎉 Pipeline complete! Your RAG system with Knowledge Graph is ready.")
 
 
 def main():
@@ -428,6 +512,11 @@ def main():
         '--no-upload',
         action='store_true',
         help='Skip Pinecone upload (generate embeddings only)'
+    )
+    parser.add_argument(
+        '--no-graph',
+        action='store_true',
+        help='Skip Knowledge Graph build'
     )
     parser.add_argument(
         '--chunks-file',
@@ -460,7 +549,7 @@ def main():
     args = parser.parse_args()
     
     # Create pipeline
-    pipeline = RAGPipeline(upload_to_pinecone=not args.no_upload)
+    pipeline = RAGPipeline(upload_to_pinecone=not args.no_upload, build_knowledge_graph=not args.no_graph)
     
     # Run pipeline
     success = pipeline.run_full_pipeline(

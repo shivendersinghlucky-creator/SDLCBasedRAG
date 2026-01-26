@@ -262,7 +262,7 @@ def pdf_parse_example(pdf_path: str, output_dir: str = None, backend: str = "pip
 
 if __name__ == '__main__':
     # Configuration
-    input_pdf = r"E://research//FIo.pdf"
+    input_pdf = r"E://research//BRD LifeInsurance.pdf"
     output_directory = "./mineru_output"
     
     # Backend options:

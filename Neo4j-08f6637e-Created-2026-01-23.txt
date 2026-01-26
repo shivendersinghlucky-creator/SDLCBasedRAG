@@ -1,0 +1,636 @@
+"""
+Knowledge Graph Manager for Neo4j
+Handles entity extraction, graph creation, and querying
+"""
+
+import os
+from neo4j import GraphDatabase
+from typing import List, Dict, Any, Tuple
+import json
+from dotenv import load_dotenv
+import vertexai
+from vertexai.generative_models import GenerativeModel
+from rich.console import Console
+from rich.table import Table
+from rich.progress import Progress, SpinnerColumn, TextColumn
+
+load_dotenv()
+console = Console()
+
+class KnowledgeGraphManager:
+    """Manages Neo4j knowledge graph operations."""
+
+    def __init__(self):
+        """Initialize Neo4j connection and Gemini LLM."""
+        console.print("\n[bold cyan]🔧 Initializing Knowledge Graph Manager...[/bold cyan]")
+
+        # Load credentials
+        self.neo4j_uri = os.getenv('NEO4J_URI')
+        self.neo4j_username = os.getenv('NEO4J_USERNAME')
+        self.neo4j_password = os.getenv('NEO4J_PASSWORD')
+        self.neo4j_database = os.getenv('NEO4J_DATABASE', 'neo4j')
+
+        console.print(f"[green]✓[/green] URI: {self.neo4j_uri}")
+        console.print(f"[green]✓[/green] Database: {self.neo4j_database}")
+
+        # Initialize Neo4j driver
+        try:
+            self.driver = GraphDatabase.driver(
+                self.neo4j_uri,
+                auth=(self.neo4j_username, self.neo4j_password)
+            )
+            # Test connection
+            self.driver.verify_connectivity()
+            console.print("[green]✓[/green] Neo4j connection established")
+        except Exception as e:
+            console.print(f"[red]✗[/red] Neo4j connection failed: {str(e)}")
+            raise
+
+        # Initialize Gemini for entity extraction
+        try:
+            project_id = os.getenv('PROJECT_ID')
+            location = os.getenv('LOCATION', 'us-central1')
+            credentials_path = os.getenv('GOOGLE_APPLICATION_CREDENTIALS')
+            
+            if credentials_path and os.path.exists(credentials_path):
+                os.environ['GOOGLE_APPLICATION_CREDENTIALS'] = credentials_path
+            
+            vertexai.init(project=project_id, location=location)
+            self.llm = GenerativeModel("gemini-2.0-flash-exp")
+            console.print("[green]✓[/green] Gemini LLM initialized")
+        except Exception as e:
+            console.print(f"[yellow]⚠[/yellow] Gemini initialization warning: {str(e)}")
+            console.print("[yellow]⚠[/yellow] Entity extraction will be skipped - only basic graph structure will be created")
+            self.llm = None
+
+        self.stats = {
+            'nodes_created': 0,
+            'relationships_created': 0,
+            'chunks_processed': 0,
+            'entities_extracted': 0
+        }
+
+    def clear_graph(self):
+        """Clear all nodes and relationships from the graph."""
+        console.print("\n[yellow]🗑️  Clearing existing graph...[/yellow]")
+
+        with self.driver.session(database=self.neo4j_database) as session:
+            result = session.run("MATCH (n) RETURN count(n) as count")
+            old_count = result.single()['count']
+
+            session.run("MATCH (n) DETACH DELETE n")
+            console.print(f"[green]✓[/green] Deleted {old_count} nodes")
+
+    def create_schema_constraints(self):
+        """Create schema constraints and indexes."""
+        console.print("\n[cyan]📐 Creating graph schema...[/cyan]")
+
+        constraints = [
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE",
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (c:Chunk) REQUIRE c.id IS UNIQUE",
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (e:Entity) REQUIRE e.name IS UNIQUE",
+            "CREATE INDEX IF NOT EXISTS FOR (e:Entity) ON (e.type)",
+            "CREATE INDEX IF NOT EXISTS FOR (c:Chunk) ON (c.pdf_name)"
+        ]
+
+        with self.driver.session(database
+        
+        =self.neo4j_database) as session:
+            for constraint in constraints:
+                try:
+                    session.run(constraint)
+                    console.print(f"[green]✓[/green] {constraint.split('FOR')[1].split('REQUIRE')[0].strip()}")
+                except Exception as e:
+                    console.print(f"[yellow]⚠[/yellow] Schema already exists or error: {str(e)}")
+
+    def extract_entities_with_gemini(self, text: str, chunk_metadata: Dict) -> Dict[str, Any]:
+        """
+        Use Gemini to extract entities and relationships from text.
+
+        Args:
+            text: The chunk text to analyze
+            chunk_metadata: Metadata about the chunk
+
+        Returns:
+            Dictionary with entities and relationships
+        """
+        prompt = f"""
+You are an expert knowledge graph builder. Extract entities and relationships from the following text.
+
+**Instructions:**
+1. Identify important entities (people, organizations, concepts, technologies, locations, dates)
+2. For each entity, specify its type (PERSON, ORGANIZATION, CONCEPT, TECHNOLOGY, LOCATION, DATE, etc.)
+3. Identify relationships between entities
+4. Return ONLY valid JSON, no markdown formatting
+
+**Text to analyze:**
+{text[:1500]}  # Limit to avoid token limits
+
+**Context:**
+- PDF Name: {chunk_metadata.get('pdf_name', 'Unknown')}
+- Page: {chunk_metadata.get('page_number', 'Unknown')}
+
+**Required JSON format:**
+{{
+  "entities": [
+    {{"name": "Entity Name", "type": "ENTITY_TYPE", "description": "brief description"}}
+  ],
+  "relationships": [
+    {{"source": "Entity1", "target": "Entity2", "type": "RELATIONSHIP_TYPE", "description": "brief description"}}
+  ]
+}}
+
+Return ONLY the JSON object, nothing else.
+"""
+
+        try:
+            # Check if LLM is available
+            if not self.llm:
+                console.print(f"[yellow]⚠[/yellow] Skipping entity extraction (LLM not available)")
+                return {'entities': [], 'relationships': []}
+            
+            response = self.llm.generate_content(prompt)
+            response_text = response.text.strip()
+
+            # Clean markdown formatting if present
+            if response_text.startswith('```'):
+                response_text = response_text.split('```')[1]
+                if response_text.startswith('json'):
+                    response_text = response_text[4:].strip()
+
+            graph_data = json.loads(response_text)
+
+            # Validate structure
+            if 'entities' not in graph_data:
+                graph_data['entities'] = []
+            if 'relationships' not in graph_data:
+                graph_data['relationships'] = []
+
+            return graph_data
+
+        except json.JSONDecodeError as e:
+            console.print(f"[red]✗[/red] JSON parse error: {str(e)}")
+            console.print(f"[dim]Response was: {response_text[:200]}...[/dim]")
+            return {'entities': [], 'relationships': []}
+        except Exception as e:
+            console.print(f"[red]✗[/red] Entity extraction error: {str(e)}")
+            return {'entities': [], 'relationships': []}
+
+    def create_document_node(self, pdf_name: str, metadata: Dict) -> str:
+        """Create a Document node."""
+        with self.driver.session(database=self.neo4j_database) as session:
+            result = session.run("""
+                MERGE (d:Document {id: $id})
+                SET d.name = $name,
+                    d.total_pages = $total_pages,
+                    d.created_at = datetime()
+                RETURN d.id as doc_id
+            """, id=pdf_name, name=pdf_name, total_pages=metadata.get('total_pages', 0))
+
+            doc_id = result.single()['doc_id']
+            self.stats['nodes_created'] += 1
+            return doc_id
+
+    def create_chunk_node(self, chunk: Dict, doc_id: str) -> str:
+        """Create a Chunk node and link to Document."""
+        with self.driver.session(database=self.neo4j_database) as session:
+            chunk_id = f"{chunk['metadata']['pdf_name']}_chunk_{chunk['metadata']['chunk_index']}"
+
+            console.print(f"[cyan]📝 Creating chunk node: {chunk_id} for doc_id: {doc_id}[/cyan]")
+            
+            result = session.run("""
+                MERGE (c:Chunk {id: $id})
+                SET c.text = $text,
+                    c.page_number = $page_number,
+                    c.chunk_index = $chunk_index,
+                    c.pdf_name = $pdf_name,
+                    c.content_type = $content_type
+                WITH c
+                MATCH (d:Document {id: $doc_id})
+                MERGE (d)-[:HAS_CHUNK]->(c)
+                RETURN c.id as chunk_id
+            """, 
+                id=chunk_id,
+                text=chunk['text'][:1000],  # Limit text storage
+                page_number=chunk['metadata'].get('page_number', 0),
+                chunk_index=chunk['metadata'].get('chunk_index', 0),
+                pdf_name=chunk['metadata'].get('pdf_name', ''),
+                content_type=chunk['metadata'].get('content_type', 'text'),
+                doc_id=doc_id
+            )
+            
+            self.stats['nodes_created'] += 1
+            self.stats['relationships_created'] += 1
+            created_chunk_id = result.single()['chunk_id']
+            console.print(f"[green]✓[/green] Chunk node created: {created_chunk_id}")
+            
+            # Extract entities with Gemini
+            graph_data = self.extract_entities_with_gemini(chunk['text'], chunk['metadata'])
+            
+            console.print(f"[cyan]🔹 Processing entities for chunk: {created_chunk_id}[/cyan]")
+            
+            entities = graph_data.get('entities', [])
+            relationships = graph_data.get('relationships', [])
+            
+            console.print(f"[dim]   Entities found: {len(entities)}[/dim]")
+            console.print(f"[dim]   Relationships found: {len(relationships)}[/dim]")
+            
+            if entities:
+                console.print(f"[dim]   Sample entities: {entities[:2]}[/dim]")
+            
+            # Create entities
+            for entity in entities:
+                console.print(f"[dim]   Creating entity: {entity.get('name', 'N/A')} ({entity.get('type', 'UNKNOWN')})[/dim]")
+                
+                session.run("""
+                    MERGE (e:Entity {name: $name})
+                    SET e.type = $type,
+                        e.description = $description
+                    WITH e
+                    MATCH (c:Chunk {id: $chunk_id})
+                    MERGE (c)-[:MENTIONS]->(e)
+                """,
+                    name=entity['name'],
+                    type=entity.get('type', 'UNKNOWN'),
+                    description=entity.get('description', ''),
+                    chunk_id=created_chunk_id
+                )
+                self.stats['nodes_created'] += 1
+                self.stats['relationships_created'] += 1
+                self.stats['entities_extracted'] += 1
+
+            # Create relationships between entities
+            for rel in relationships:
+                console.print(f"[dim]   Creating relationship: {rel.get('source', 'N/A')} -> {rel.get('target', 'N/A')}[/dim]")
+                
+                session.run("""
+                    MATCH (source:Entity {name: $source_name})
+                    MATCH (target:Entity {name: $target_name})
+                    MERGE (source)-[r:RELATED_TO {type: $rel_type}]->(target)
+                    SET r.description = $description
+                """,
+                    source_name=rel['source'],
+                    target_name=rel['target'],
+                    rel_type=rel.get('type', 'RELATED'),
+                    description=rel.get('description', '')
+                )
+                self.stats['relationships_created'] += 1
+            
+            return created_chunk_id
+
+    def build_graph_from_chunks(self, chunks: List[Dict]) -> bool:
+        """
+        Main method to build knowledge graph from chunks.
+
+        Args:
+            chunks: List of chunk dictionaries with text and metadata
+
+        Returns:
+            True if successful
+        """
+        console.print("\n[bold cyan]🕸️  Building Knowledge Graph from Chunks...[/bold cyan]")
+
+        # Group chunks by document
+        docs_chunks = {}
+        for chunk in chunks:
+            pdf_name = chunk['metadata']['pdf_name']
+            if pdf_name not in docs_chunks:
+                docs_chunks[pdf_name] = []
+            docs_chunks[pdf_name].append(chunk)
+
+        console.print(f"[cyan]📊 Processing {len(chunks)} chunks from {len(docs_chunks)} documents[/cyan]")
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console
+        ) as progress:
+
+            for pdf_name, pdf_chunks in docs_chunks.items():
+                task = progress.add_task(f"[cyan]Processing {pdf_name}...", total=len(pdf_chunks))
+
+                # Create document node
+                doc_metadata = {
+                    'total_pages': max([c['metadata'].get('page_number', 0) for c in pdf_chunks])
+                }
+                console.print(f"[cyan]📄 Creating document node for: {pdf_name}[/cyan]")
+                doc_id = self.create_document_node(pdf_name, doc_metadata)
+                console.print(f"[green]✓[/green] Document node created: {doc_id}")
+
+                # Process each chunk
+                for chunk in pdf_chunks:
+                    # Create chunk node
+                    chunk_id = self.create_chunk_node(chunk, doc_id)
+
+                    self.stats['chunks_processed'] += 1
+                    progress.update(task, advance=1)
+
+                progress.update(task, description=f"[green]✓ {pdf_name}")
+
+        console.print("\n[bold green]✅ Knowledge Graph Built Successfully![/bold green]")
+        self.print_stats()
+        return True
+
+    def print_stats(self):
+        """Print graph statistics."""
+        table = Table(title="📊 Knowledge Graph Statistics", show_header=True, header_style="bold cyan")
+        table.add_column("Metric", style="cyan")
+        table.add_column("Count", justify="right", style="green")
+
+        table.add_row("Chunks Processed", str(self.stats['chunks_processed']))
+        table.add_row("Nodes Created", str(self.stats['nodes_created']))
+        table.add_row("Relationships Created", str(self.stats['relationships_created']))
+        table.add_row("Entities Extracted", str(self.stats['entities_extracted']))
+
+        console.print(table)
+
+    def get_graph_summary(self):
+        """Query and display graph summary."""
+        console.print("\n[bold cyan]📈 Graph Database Summary[/bold cyan]")
+
+        with self.driver.session(database=self.neo4j_database) as session:
+            # Node counts by label
+            result = session.run("""
+                MATCH (n)
+                RETURN labels(n)[0] as label, count(n) as count
+                ORDER BY count DESC
+            """)
+
+            table = Table(title="Nodes by Type", show_header=True)
+            table.add_column("Node Type", style="cyan")
+            table.add_column("Count", justify="right", style="green")
+
+            for record in result:
+                table.add_row(record['label'], str(record['count']))
+
+            console.print(table)
+
+            # Relationship counts
+            result = session.run("""
+                MATCH ()-[r]->()
+                RETURN type(r) as rel_type, count(r) as count
+                ORDER BY count DESC
+            """)
+
+            table = Table(title="Relationships by Type", show_header=True)
+            table.add_column("Relationship Type", style="cyan")
+            table.add_column("Count", justify="right", style="green")
+
+            for record in result:
+                table.add_row(record['rel_type'], str(record['count']))
+
+            console.print(table)
+
+    def query_entities_by_type(self, entity_type: str, limit: int = 10):
+        """Query and display entities by type."""
+        console.print(f"\n[bold cyan]🔍 Top {limit} {entity_type} Entities[/bold cyan]")
+
+        with self.driver.session(database=self.neo4j_database) as session:
+            result = session.run("""
+                MATCH (e:Entity {type: $entity_type})<-[:MENTIONS]-(c:Chunk)
+                RETURN e.name as name,
+                       e.description as description,
+                       count(c) as mentions
+                ORDER BY mentions DESC
+                LIMIT $limit
+            """, entity_type=entity_type, limit=limit)
+
+            table = Table(show_header=True)
+            table.add_column("Entity Name", style="cyan")
+            table.add_column("Description", style="white")
+            table.add_column("Mentions", justify="right", style="green")
+
+            for record in result:
+                table.add_row(
+                    record['name'],
+                    record['description'][:50] + "..." if len(record['description']) > 50 else record['description'],
+                    str(record['mentions'])
+                )
+
+            console.print(table)
+
+    def get_document_graph(self, pdf_name: str):
+        """Display document structure as a graph."""
+        console.print(f"\n[bold cyan]📄 Document Graph: {pdf_name}[/bold cyan]")
+
+        with self.driver.session(database=self.neo4j_database) as session:
+            result = session.run("""
+                MATCH (d:Document {id: $pdf_name})-[:HAS_CHUNK]->(c:Chunk)-[:MENTIONS]->(e:Entity)
+                RETURN d.name as doc,
+                       count(DISTINCT c) as chunks,
+                       count(DISTINCT e) as entities,
+                       collect(DISTINCT e.type) as entity_types
+            """, pdf_name=pdf_name)
+
+            record = result.single()
+            if record:
+                console.print(f"[green]Document:[/green] {record['doc']}")
+                console.print(f"[green]Chunks:[/green] {record['chunks']}")
+                console.print(f"[green]Unique Entities:[/green] {record['entities']}")
+                console.print(f"[green]Entity Types:[/green] {', '.join(record['entity_types'])}")
+
+    def find_related_entities(self, entity_name: str, max_depth: int = 2, limit: int = 10) -> List[Dict[str, Any]]:
+        """
+        Find entities related to a given entity through graph traversal.
+        
+        Args:
+            entity_name: Name of the entity to start from
+            max_depth: Maximum traversal depth
+            limit: Maximum number of related entities to return
+            
+        Returns:
+            List of related entities with relationship info
+        """
+        console.print(f"\n🔍 Finding entities related to: {entity_name}")
+        
+        with self.driver.session(database=self.neo4j_database) as session:
+            # Build query with dynamic range
+            query = f"""
+                MATCH path = (start:Entity {{name: $entity_name}})-[*1..{max_depth}]-(related:Entity)
+                WHERE start <> related
+                WITH related, min(length(path)) as distance
+                RETURN related.name as name,
+                       related.type as type,
+                       related.description as description,
+                       distance
+                ORDER BY distance, related.name
+                LIMIT $limit
+            """
+            
+            result = session.run(query, entity_name=entity_name, limit=limit)
+            
+            related_entities = []
+            for record in result:
+                related_entities.append({
+                    'name': record['name'],
+                    'type': record['type'],
+                    'description': record['description'],
+                    'distance': record['distance']
+                })
+            
+            return related_entities
+    
+    def get_entity_context(self, entity_name: str) -> Dict[str, Any]:
+        """
+        Get comprehensive context about an entity including relationships and mentions.
+        
+        Args:
+            entity_name: Name of the entity
+            
+        Returns:
+            Dictionary with entity info and relationships
+        """
+        console.print(f"\n📋 Getting context for entity: {entity_name}")
+        
+        with self.driver.session(database=self.neo4j_database) as session:
+            # Get entity info
+            entity_result = session.run("""
+                MATCH (e:Entity {name: $entity_name})
+                RETURN e.name as name, e.type as type, e.description as description
+            """, entity_name=entity_name)
+            
+            entity_record = entity_result.single()
+            if not entity_record:
+                return None
+            
+            entity_info = {
+                'name': entity_record['name'],
+                'type': entity_record['type'],
+                'description': entity_record['description']
+            }
+            
+            # Get relationships
+            rel_result = session.run("""
+                MATCH (e:Entity {name: $entity_name})-[r:RELATED_TO]-(other:Entity)
+                RETURN other.name as related_entity,
+                       other.type as related_type,
+                       r.type as relationship_type,
+                       r.description as relationship_desc,
+                       type(r) as direction
+                ORDER BY other.name
+            """, entity_name=entity_name)
+            
+            relationships = []
+            for record in rel_result:
+                relationships.append({
+                    'entity': record['related_entity'],
+                    'entity_type': record['related_type'],
+                    'relationship': record['relationship_type'],
+                    'description': record['relationship_desc']
+                })
+            
+            # Get document mentions
+            mention_result = session.run("""
+                MATCH (e:Entity {name: $entity_name})<-[:MENTIONS]-(c:Chunk)-[:HAS_CHUNK]->(d:Document)
+                RETURN d.name as document,
+                       count(c) as mentions,
+                       collect(DISTINCT c.page_number) as pages
+                ORDER BY mentions DESC
+            """, entity_name=entity_name)
+            
+            mentions = []
+            for record in mention_result:
+                mentions.append({
+                    'document': record['document'],
+                    'mentions': record['mentions'],
+                    'pages': record['pages']
+                })
+            
+            entity_info['relationships'] = relationships
+            entity_info['mentions'] = mentions
+            
+            return entity_info
+    
+    def close(self):
+        """Close Neo4j connection."""
+        if self.driver:
+            self.driver.close()
+            console.print("[green]✓[/green] Neo4j connection closed")
+    
+    def search_entities_by_text(self, search_text: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """
+        Search for entities by text similarity in their names or descriptions.
+        
+        Args:
+            search_text: Text to search for
+            limit: Maximum results to return
+            
+        Returns:
+            List of matching entities
+        """
+        console.print(f"\n🔍 Searching entities for: {search_text}")
+        
+        with self.driver.session(database=self.neo4j_database) as session:
+            result = session.run("""
+                MATCH (e:Entity)
+                WHERE toLower(e.name) CONTAINS toLower($search_text)
+                   OR toLower(e.description) CONTAINS toLower($search_text)
+                RETURN e.name as name,
+                       e.type as type,
+                       e.description as description
+                ORDER BY 
+                    CASE WHEN toLower(e.name) CONTAINS toLower($search_text) THEN 0 ELSE 1 END,
+                    e.name
+                LIMIT $limit
+            """, search_text=search_text, limit=limit)
+            
+            entities = []
+            for record in result:
+                entities.append({
+                    'name': record['name'],
+                    'type': record['type'],
+                    'description': record['description']
+                })
+            
+            return entities
+
+
+# Test function
+if __name__ == "__main__":
+    import json
+    
+    manager = KnowledgeGraphManager()
+
+    # Load real BRD chunks instead of sample data
+    console.print("\n[cyan]Loading real BRD chunks from chunking/brd_chunks.json...[/cyan]")
+    try:
+        with open('chunking/brd_chunks.json', 'r', encoding='utf-8') as f:
+            all_chunks = json.load(f)
+        
+        # Use first 5 chunks for testing
+        sample_chunks = all_chunks[:5]
+        console.print(f"[green]✓[/green] Loaded {len(sample_chunks)} BRD chunks")
+        
+        # Transform to expected format
+        transformed_chunks = []
+        for idx, chunk in enumerate(sample_chunks):
+            transformed_chunks.append({
+                'text': chunk['text'],
+                'metadata': {
+                    'pdf_name': chunk['metadata'].get('pdf_name', 'BRD'),
+                    'page_number': chunk['metadata'].get('page_numbers', [0])[0] if chunk['metadata'].get('page_numbers') else 0,
+                    'chunk_index': idx,
+                    'content_type': chunk['metadata'].get('content_type', 'text')
+                }
+            })
+        
+    except FileNotFoundError:
+        console.print("[yellow]⚠[/yellow] brd_chunks.json not found, using sample data")
+        # Fallback to sample data
+        transformed_chunks = [
+            {
+                'text': "Machine learning is a subset of artificial intelligence. TensorFlow is a popular framework.",
+                'metadata': {
+                    'pdf_name': 'BRD',
+                    'page_number': 1,
+                    'chunk_index': 0,
+                    'content_type': 'text'
+                }
+            }
+        ]
+
+    manager.clear_graph()
+    manager.create_schema_constraints()
+    manager.build_graph_from_chunks(transformed_chunks)
+    manager.get_graph_summary()
+    manager.close()
